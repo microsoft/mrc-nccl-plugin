@@ -1,12 +1,13 @@
 # Plugins built by `make` / `make all`. Each plugin can also be built on its
-# own, e.g. `make net` or `make tuner`, or by overriding PLUGINS, e.g.
-# `make PLUGINS=tuner`.
-PLUGINS ?= net tuner
+# own, e.g. `make net`, `make tuner` or `make gin`, or by overriding PLUGINS,
+# e.g. `make PLUGINS=tuner`.
+PLUGINS ?= net tuner gin
 
 # TARGET is kept for backward compatibility with older build scripts.
 TARGET ?= libnccl-net-mrc.so
 NET_TARGET ?= $(TARGET)
 TUNER_TARGET ?= libnccl-tuner-mrc.so
+GIN_TARGET ?= libnccl-gin-mrc.so
 
 all: $(PLUGINS)
 
@@ -16,10 +17,14 @@ net:
 tuner:
 	$(MAKE) -C tuner OUTPUT=$(abspath $(TUNER_TARGET))
 
+# Needs DOCA GPUNetIO and an NCCL_HOME built with GIN_MRC=1.
+gin:
+	$(MAKE) -C net gin GIN_OUTPUT=$(abspath $(GIN_TARGET))
+
 clean: clean-net clean-tuner
 
 clean-net:
-	$(MAKE) -C net OUTPUT=$(abspath $(NET_TARGET)) clean
+	$(MAKE) -C net OUTPUT=$(abspath $(NET_TARGET)) GIN_OUTPUT=$(abspath $(GIN_TARGET)) clean
 
 clean-tuner:
 	$(MAKE) -C tuner OUTPUT=$(abspath $(TUNER_TARGET)) clean
@@ -31,4 +36,4 @@ test: net
 test-tuner:
 	$(MAKE) -C tuner test
 
-.PHONY: all net tuner clean clean-net clean-tuner test test-tuner
+.PHONY: all net tuner gin clean clean-net clean-tuner test test-tuner
