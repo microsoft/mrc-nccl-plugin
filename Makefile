@@ -17,7 +17,7 @@ net:
 tuner:
 	$(MAKE) -C tuner OUTPUT=$(abspath $(TUNER_TARGET))
 
-# Needs the open-source DOCA GPUNetIO (DOCA_HOME) and an NCCL_HOME built with GIN_MRC=1 against it.
+# Needs the DOCA SDK (MRC_HOME) and an NCCL_HOME built with GIN_MRC=1.
 gin:
 	$(MAKE) -C net gin GIN_OUTPUT=$(abspath $(GIN_TARGET))
 
