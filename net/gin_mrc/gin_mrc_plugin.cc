@@ -50,7 +50,7 @@
 
 #include "transport/net_ib/common.h"
 
-#include "gin/gin_v14.h"
+#include "gin/gin_v15.h"
 #include "mrc_cpu_rq.h"
 #include "mrc_qp.h"
 #include "nccl_device/gin/mrc/gin_mrc_dev.h"
@@ -630,7 +630,7 @@ static ncclResult_t mrcGinDevices(int* ndev) {
   return ncclSuccess;
 }
 
-static ncclResult_t mrcGinGetGinProperties(ncclGinProperties_v14_t* ginProps) {
+static ncclResult_t mrcGinGetGinProperties(ncclGinProperties_v15_t* ginProps) {
   // A signal is the immediate on the data write itself and rides the same QP, so ordered
   // delivery gives it the strong-signal guarantee.
   ginProps->supportsStrongSignals = true;
@@ -641,6 +641,8 @@ static ncclResult_t mrcGinGetGinProperties(ncclGinProperties_v14_t* ginProps) {
   // Notably NCCL's GIN symmetric kernels do use VA signals: set
   // NCCL_SYM_GIN_KERNELS_ENABLE=0 when a workload would engage them.
   ginProps->supportsVASignals = true;
+  // Must match ncclGinApi_BarrierOptions<NCCL_NET_DEVICE_GIN_MRC> in NCCL's gin_mrc.h.
+  ginProps->barrierOptions = NCCL_GIN_BARRIER_DEFAULT;
   return ncclSuccess;
 }
 
@@ -733,7 +735,7 @@ fail:
 }
 
 static ncclResult_t mrcGinConnect(void* ctx, void* handles[], int nranks, int rank, void* listenComm,
-                                  void** collComm) {
+                                  void** collComm, volatile uint32_t* abortFlag) {
   struct mrcGinListenComm* lComm = (struct mrcGinListenComm*)listenComm;
   struct mrcGinCollComm* cComm = nullptr;
   ncclResult_t ret = ncclSuccess;
@@ -751,11 +753,11 @@ static ncclResult_t mrcGinConnect(void* ctx, void* handles[], int nranks, int ra
   // Ring: connect forward, accept from behind. Both sides of every link are established by
   // some rank's connect(), so this completes without a separate barrier.
   NCCLCHECKGOTO(ncclSocketInit(&cComm->sendSock, &nextHandle->connectAddr, nextHandle->magic, ncclSocketTypeNetIb,
-                               NULL, 0, 0),
+                               abortFlag, 0, 0),
                 ret, fail);
   NCCLCHECKGOTO(ncclSocketConnect(&cComm->sendSock), ret, fail);
-  NCCLCHECKGOTO(ncclSocketInit(&cComm->recvSock, NULL, NCCL_SOCKET_MAGIC, ncclSocketTypeUnknown, NULL, 0, 0), ret,
-                fail);
+  NCCLCHECKGOTO(ncclSocketInit(&cComm->recvSock, NULL, NCCL_SOCKET_MAGIC, ncclSocketTypeUnknown, abortFlag, 0, 0),
+                ret, fail);
   NCCLCHECKGOTO(ncclSocketAccept(&cComm->recvSock, &lComm->sock), ret, fail);
   NCCLCHECKGOTO(mrcGinSocketWaitReady(&cComm->sendSock), ret, fail);
   NCCLCHECKGOTO(mrcGinSocketWaitReady(&cComm->recvSock), ret, fail);
@@ -881,7 +883,7 @@ static void mrcGinSetupSignals(struct mrcGinContext* ctx, int c, uint64_t* slots
   sigs->mcst = mrcCpuRqNeedsMcst(ctx->cudaId);
 }
 
-static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v14_t* config, void** outGinCtx,
+static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v15_t* config, void** outGinCtx,
                                         ncclNetDeviceHandle_v11_t** outDevHandle) {
   struct mrcGinCollComm* cComm = (struct mrcGinCollComm*)collComm;
   ncclResult_t status = ncclSuccess;
@@ -931,12 +933,8 @@ static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v14_t* con
          nSignals, 3 * nranks, mrcCpuRqMaxSignalIds());
     return ncclInvalidUsage;
   }
-  // A rank stride > 1 would make the device-side peer index (compacted by NCCL) disagree with
-  // the stride-sparse QP array that the progress loops walk.
-  if (config->rankStride != 1) {
-    WARN("GIN/MRC : rank stride %d is not supported (set NCCL_P2P_DISABLE=1)", config->rankStride);
-    return ncclInvalidUsage;
-  }
+  // config->peerArray is ignored: every rank connects a QP to every peer, which v15 allows, and
+  // ranks stay indexed by the handles passed to connect().
 
   ctx = (struct mrcGinContext*)calloc(1, sizeof(*ctx));
   if (ctx == nullptr) return ncclSystemError;
@@ -1338,7 +1336,7 @@ static ncclResult_t mrcGinFinalize(void* ctx) {
   return ncclIbFinalizeDevices();
 }
 
-ncclGin_v14_t NCCL_GIN_PLUGIN_SYMBOL = {
+ncclGin_v15_t NCCL_GIN_PLUGIN_SYMBOL = {
   "MRC",
   mrcGinInit,
   mrcGinDevices,

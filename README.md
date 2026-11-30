@@ -5,7 +5,7 @@ External NCCL plugins using MRC (Multi-Path Reliable Connection) as transport:
 * **NET plugin** (`libnccl-net-mrc.so`) — host-initiated networking, NCCL NET plugin ABI v12. Reports
   the network name `MRC` and requires a NCCL runtime that supports v12; the legacy C sources are not
   part of this build.
-* **GIN plugin** (`libnccl-gin-mrc.so`) — GPU-initiated networking, NCCL GIN plugin ABI v14. Provides the
+* **GIN plugin** (`libnccl-gin-mrc.so`) — GPU-initiated networking, NCCL GIN plugin ABI v15. Provides the
   host half of NCCL's `NCCL_NET_DEVICE_GIN_MRC` backend; the device half ships inside NCCL as
   `nccl_device/gin/mrc/`. This branch implements GIN with CPU-managed receive queues (below).
 * **Tuner plugin** (`libnccl-tuner-mrc.so`) — selects NCCL algorithms and protocols; see
@@ -26,11 +26,12 @@ On this branch the receive queues are managed by the CPU:
 * GDRCopy is required on every node, with forced-PCIe support for Data Direct.
 * It costs one busy-polling host thread per GIN context set (per device communicator and NIC).
 * Defaults: `NCCL_GIN_MRC_RQ_DEPTH` 1024, `NCCL_GIN_MRC_MIN_RNR_TIMER` 1 (0.01 ms).
-* NCCL reports backend version 11 to the plugin.
+* NCCL reports backend version 1 to the plugin.
 
-CPU-managed and GPU-managed receive queues live on separate branches of both this repository and
-NCCL (`mrc-gin-v2.32.6-cpu-rq` and `mrc-gin-v2.32.6-gpu-rq`). Build NCCL and this plugin from the same
-branch: each plugin accepts only its branch's backend version, and context creation fails with a
+CPU-managed and GPU-managed receive queues live on separate branches of this repository
+(`mrc-gin-v2.32.6-cpu-rq` and `mrc-gin-v2.32.6-gpu-rq`) and of NCCL (`mrc-gin-v2.32.7-cpu-rq` and
+`mrc-gin-v2.32.7-gpu-rq`). Build each plugin against the NCCL branch of the same mode: each plugin
+accepts only its mode's backend version, and context creation fails with a
 message naming both versions otherwise. To compare the two, see
 [Performance: CPU RQ vs GPU RQ](#performance-cpu-rq-vs-gpu-rq).
 
@@ -65,8 +66,8 @@ rewriting a shared object. The output libraries are `libnccl-net-mrc.so` and `li
 
 ### GIN plugin and NCCL
 
-The device half of the MRC GIN backend lives in NCCL (branch `mrc-gin-v2.32.6-cpu-rq`) and is opt-in
-(`GIN_MRC=1`).
+The device half of the MRC GIN backend lives in NCCL (branch `mrc-gin-v2.32.7-cpu-rq`). It is compiled
+in by default for CUDA 13.0 or newer and `sm_100` or newer, next to GDAKI.
 
 **Step 1: build NCCL.** The device code uses the open-source GPUNetIO that NCCL bundles (updated to
 [NVIDIA-DOCA/gpunetio](https://github.com/NVIDIA-DOCA/gpunetio) `main`, which has
@@ -84,7 +85,7 @@ Without the script, build NCCL with the following. The script uses the same flag
 `NVCC_GENCODE` fixed to GB200 (`sm_100`):
 
 ```bash
-make -j src.build BUILDDIR=$PWD/build GIN_MRC=1 \
+make -j src.build BUILDDIR=$PWD/build \
   NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100"
 ```
 
@@ -98,21 +99,17 @@ make gin MRC_HOME=/opt/mellanox/doca CUDA_HOME=/usr/local/cuda NCCL_HOME=/path/t
 If you change the signal immediate layout (see [Signals and receive queues](#signals-and-receive-queues)),
 pass the same `-DDOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT` to NCCL and, in `CXXFLAGS`, to the plugin.
 
-**Step 3: build applications against that NCCL.** Compile any code that uses the device API with:
-
-```bash
--DNCCL_GIN_MRC_ENABLE=1 -I/path/to/nccl/build/include
-```
-
-This selects MRC and disables GDAKI. The NCCL install carries the GPUNetIO device headers MRC needs,
-so the application needs no DOCA include path or library beyond it.
+**Step 3: build applications against that NCCL.** Compile any code that uses the device API with
+`-I/path/to/nccl/build/include`, for `sm_100` or newer with CUDA 13.0 or newer. MRC device code is
+then compiled in next to GDAKI, and `NCCL_GIN_TYPE=6` selects MRC at run time (GDAKI has priority
+otherwise). The NCCL install carries the GPUNetIO device headers MRC needs, so the application needs
+no DOCA include path or library beyond it.
 
 JIT-compiled kernels, such as NCCL EP's, are compiled at run time against the NCCL headers they find.
 Set the following for every rank:
 
 ```bash
 export NCCL_EP_JIT_BUILD_INCLUDE_DIR=/path/to/nccl/build/include
-export NVCC_EXTRA_FLAGS="-DNCCL_GIN_MRC_ENABLE=1"
 ```
 
 ### Signals and receive queues
@@ -215,7 +212,7 @@ mpirun -np 16 --map-by ppr:4:node --bind-to none --hostfile hostfile \
   -x NCCL_GIN_TYPE=6 -x NCCL_P2P_DISABLE=1 -x NCCL_SHM_DISABLE=1 -x NCCL_NVLS_ENABLE=0 \
   -x NCCL_MNNVL_ENABLE=0 -x NCCL_IB_HCA==mlx5_1:1:0:1,mlx5_0:1:0:0,mlx5_3:1:1:1,mlx5_2:1:1:0 \
   -x NCCL_IB_DATA_DIRECT=0 -x NCCL_GIN_MRC_DATA_DIRECT=1 \
-  -x NCCL_EP_JIT_BUILD_INCLUDE_DIR=$NCCL_BUILD/include -x NVCC_EXTRA_FLAGS=-DNCCL_GIN_MRC_ENABLE=1 \
+  -x NCCL_EP_JIT_BUILD_INCLUDE_DIR=$NCCL_BUILD/include \
   <binary> <args>
 ```
 

@@ -1,6 +1,6 @@
 {
   global:
-    ncclGinPlugin_v14;
+    ncclGinPlugin_v15;
   local:
     *;
 };

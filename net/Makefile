@@ -45,7 +45,7 @@ GIT_VERSION_FILE := $(OBJDIR)/include/nccl_git_version.h
 
 # GIN plugin: the net_ib device discovery above plus the MRC QP code, built on the DOCA SDK in
 # MRC_HOME (verbs and GPUNetIO: the RCX QP type is a DOCA SDK feature). NCCL_HOME is an NCCL built
-# with GIN_MRC=1 from the same (CPU RQ) branch. NCCL's device code is the open-source GPUNetIO it
+# from the same (CPU RQ) branch. NCCL's device code is the open-source GPUNetIO it
 # embeds: mrc_cpu_rq.cc lays out its device QPs and decodes its signal immediates with the
 # open-source GPUNetIO headers NCCL installs (NCCL_DOCA_OSS_INC), never next to the DOCA SDK headers:
 # they share include guards. Pass the same immediate layout as NCCL (e.g.
@@ -83,7 +83,7 @@ $(GIN_OSS_OBJS): $(OBJDIR)/%.o: %.cc Makefile
 	@printf "Compiling  %-35s > %s\n" $< $@
 	@mkdir -p $(dir $@)
 	@[ -f $(NCCL_DOCA_OSS_INC)/common/doca_gpunetio_verbs_dev.h ] || \
-	  { echo "NCCL_HOME=$(NCCL_HOME) has no open-source GPUNetIO headers (build NCCL with GIN_MRC=1)"; exit 1; }
+	  { echo "NCCL_HOME=$(NCCL_HOME) has no open-source GPUNetIO headers (build NCCL from the MRC branch)"; exit 1; }
 	$(CXX) $(CXXFLAGS) -Igin_mrc -I$(NCCL_DOCA_OSS_INC) -I$(CUDA_HOME)/include -MMD -MP -c $< -o $@
 
 # Single-node RCX loopback check of put_immediate + CPU signal delivery (see the test source).

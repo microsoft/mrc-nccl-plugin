@@ -17,7 +17,7 @@ net:
 tuner:
 	$(MAKE) -C tuner OUTPUT=$(abspath $(TUNER_TARGET))
 
-# Needs the DOCA SDK (MRC_HOME) and an NCCL_HOME built with GIN_MRC=1.
+# Needs the DOCA SDK (MRC_HOME) and an NCCL_HOME built from the MRC branch.
 gin:
 	$(MAKE) -C net gin GIN_OUTPUT=$(abspath $(GIN_TARGET))
 
