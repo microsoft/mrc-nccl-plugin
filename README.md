@@ -7,7 +7,7 @@ External NCCL plugins using MRC (Multi-Path Reliable Connection) as transport:
   part of this build.
 * **GIN plugin** (`libnccl-gin-mrc.so`) — GPU-initiated networking, NCCL GIN plugin ABI v15. Provides the
   host half of NCCL's `NCCL_NET_DEVICE_GIN_MRC_GDA` backend; the device half ships inside NCCL as
-  `nccl_device/gin/mrc/`. This branch implements GIN with CPU-managed receive queues (below).
+  `nccl_device/gin/mrc/`. GIN signals are delivered from CPU-managed receive queues (below).
 * **Tuner plugin** (`libnccl-tuner-mrc.so`) — selects NCCL algorithms and protocols; see
   [Tuner plugin](#tuner-plugin).
 
@@ -17,23 +17,18 @@ External NCCL plugins using MRC (Multi-Path Reliable Connection) as transport:
 
 MRC QPs have no RDMA atomics, so every GIN signal travels as the immediate of an RDMA
 Write-with-Immediate. Each one consumes a receive WQE on the target and produces a receive completion.
-On this branch the receive queues are managed by the CPU:
+The receive queues are managed by the CPU:
 
 * A progress thread of the GIN plugin drains the receive CQs, which are in host memory, and adds each
   signal value to its GPU slot through GDRCopy. Signals are applied even if no kernel is running on the
   receiver.
-* NCCL's device code is the open-source GPUNetIO (`doca_gpu_dev_verbs_put_immediate`) that NCCL bundles.
+* NCCL's device code posts the Write-with-Immediates with the open-source GPUNetIO device code that NCCL
+  bundles, carrying MRC's own signal immediate (see [Signals and receive queues](#signals-and-receive-queues)).
 * GDRCopy is required on every node, with forced-PCIe support for Data Direct.
 * It costs one busy-polling host thread per GIN context set (per device communicator and NIC).
 * Defaults: `NCCL_GIN_MRC_RQ_DEPTH` 1024, `NCCL_GIN_MRC_MIN_RNR_TIMER` 1 (0.01 ms).
-* NCCL reports backend version 1 to the plugin.
-
-CPU-managed and GPU-managed receive queues live on separate branches of this repository
-(`mrc-gin-v2.32.6-cpu-rq` and `mrc-gin-v2.32.6-gpu-rq`) and of NCCL (`mrc-gin-v2.32.7-cpu-rq` and
-`mrc-gin-v2.32.7-gpu-rq`). Build each plugin against the NCCL branch of the same mode: each plugin
-accepts only its mode's backend version, and context creation fails with a
-message naming both versions otherwise. To compare the two, see
-[Performance: CPU RQ vs GPU RQ](#performance-cpu-rq-vs-gpu-rq).
+* NCCL reports backend version 1 to the plugin. The plugin rejects other versions, so build it against
+  the NCCL MRC branch below.
 
 ## Requirements
 
@@ -69,22 +64,15 @@ rewriting a shared object. The output libraries are `libnccl-net-mrc.so` and `li
 The device half of the MRC GIN backend lives in NCCL (branch `mrc-gin-v2.32.7-cpu-rq`). It is compiled
 in by default for CUDA 13.0 or newer and `sm_100` or newer, next to GDAKI.
 
-**Step 1: build NCCL.** The device code uses the open-source GPUNetIO that NCCL bundles (updated to
-[NVIDIA-DOCA/gpunetio](https://github.com/NVIDIA-DOCA/gpunetio) `main`, which has
-`doca_gpu_dev_verbs_put_immediate`). Its device headers are installed with NCCL's, and the GIN plugin's
-CPU RQ code compiles against them. To use another open-source GPUNetIO tree instead, pass
-`DOCA_HOME=/path/to/gpunetio`; it must have `put_immediate`. `build-nccl-gin-mrc.sh` in the NCCL tree
-builds NCCL and rebuilds `docs/examples` in place against it:
+**Step 1: build NCCL.** The device code uses the open-source
+[GPUNetIO](https://github.com/NVIDIA-DOCA/gpunetio) device code that NCCL bundles for GDAKI (v5.1 on
+NCCL's `dev` branch, which the MRC branch is based on). Its device headers are installed with NCCL's,
+and the GIN plugin's CPU RQ code compiles against them, together with NCCL's
+`nccl_device/gin/mrc/gin_mrc_dev.h`, which defines the signal immediate. To use another open-source
+GPUNetIO tree instead, pass `DOCA_HOME=/path/to/gpunetio`. For GB200 (`sm_100`):
 
 ```bash
 cd /path/to/nccl
-BUILD_DIR=$PWD/build ./build-nccl-gin-mrc.sh
-```
-
-Without the script, build NCCL with the following. The script uses the same flags, with
-`NVCC_GENCODE` fixed to GB200 (`sm_100`):
-
-```bash
 make -j src.build BUILDDIR=$PWD/build \
   NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100"
 ```
@@ -185,9 +173,9 @@ fabrics.
 ### Single-node loopback
 
 `make gin-test` builds `gin_mrc_rcx_loopback`, a single-node check of the data path. It connects
-two RCX QPs of one NIC to each other, posts `doca_gpu_dev_verbs_put_immediate` from a kernel and
-delivers signals on the CPU. It reports latency and message rate, with a plain-write ping-pong as
-reference.
+two RCX QPs of one NIC to each other, posts Write-with-Immediates carrying MRC signal immediates from a
+kernel, as NCCL does, and delivers signals on the CPU. It reports latency and message rate, with a
+plain-write ping-pong as reference.
 
 ```bash
 make gin-test NCCL_HOME=/path/to/nccl/build
@@ -227,7 +215,9 @@ MPI transport settings. Check the log for `GIN/MRC : rank ... (CPU RQ` to confir
 | MoE low latency | NCCL EP `ep_bench -a ll -V` | LL dispatch/combine, latency | `Global validation: Dispatch=PASSED, Combine=PASSED` |
 | MoE high throughput | NCCL EP `ep_bench -a ht -V` | HT dispatch/combine, bandwidth | `Global validation: Dispatch=PASSED, Combine=PASSED` |
 
-The NCCL examples are built by `build-nccl-gin-mrc.sh` (step 1 above). `ep_bench` (`nccl-extensions`,
+Build an NCCL example in its directory against the NCCL from step 1, for example
+`make MPI=1 MPI_HOME=$MPI_HOME NCCL_HOME=/path/to/nccl/build NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100"`
+in `docs/examples/06_device_api/03_alltoall_hybrid/c`. `ep_bench` (`nccl-extensions`,
 `nccl_ep/ep_bench.cu`) JIT-compiles its kernels against `NCCL_EP_JIT_BUILD_INCLUDE_DIR`. Its defaults are 128 tokens for LL and 4096 for HT, hidden 7168, top-k 8, 256 experts, 10
 warm-up and 50 timed iterations.
 
@@ -235,33 +225,6 @@ For performance, compare `ep_bench`'s `--- Host-observed performance ---` averag
 the `--- BW based on total time ---` dispatch and combine totals (HT). Run-to-run variation on a shared
 fabric is around 10 % for LL, so alternate the configurations you compare over several rounds rather
 than running all of one first.
-
-### Performance: CPU RQ vs GPU RQ
-
-Measured before the split, with the combined CPU/GPU RQ code and `ep_bench` defaults on 4 nodes × 4
-GB200 (16 ranks), DOCA SDK 3.2, CUDA 13.0, Data Direct on. Each value is the mean ± standard deviation
-of 5 rounds that alternate the two modes. Lower times are better.
-
-| Metric | CPU RQ | GPU RQ | GPU RQ vs CPU RQ |
-|---|---|---|---|
-| HT dispatch (ms) | 78.2 ± 2.2 | 77.1 ± 0.9 | −1.4 %, within noise |
-| HT combine (ms) | 72.2 ± 2.4 | 76.4 ± 0.8 | **+5.8 %** (significant; CPU RQ faster in 4 of 5 rounds) |
-| HT dispatch + combine (ms) | 150.5 ± 4.4 | 153.5 ± 1.6 | +2.0 % |
-| LL dispatch avg (ms) | 6.78 ± 0.35 | 7.21 ± 0.41 | +6.2 %, within noise |
-| LL combine avg (ms) | 8.50 ± 0.57 | 8.67 ± 0.49 | +2.0 %, within noise |
-| Busy host threads per node (4 ranks) | 20–24 | 4–8 | CPU RQ uses about 4–5 extra cores per GPU |
-
-* **Throughput:** HT dispatch is the same in both modes. CPU RQ is consistently faster at HT combine,
-  which sends many small signals. The likely cause is that the host thread drains receive queues
-  continuously, while GPU RQ applies signals only when the receiving kernel polls. Changing GPU RQ's
-  RQ depth or RNR timer, or turning Data Direct off, did not close the gap.
-* **Latency:** LL favours CPU RQ on average, but the differences are within the round-to-round spread.
-* **Host CPU:** the GPU RQ busy threads are each rank's main thread waiting on the GPU. CPU RQ adds one
-  polling thread per GIN context set; NCCL EP creates several device communicators per rank.
-
-Choose CPU RQ (`mrc-gin-v2.32.6-cpu-rq`) when host cores are available. Choose GPU RQ
-(`mrc-gin-v2.32.6-gpu-rq`) when host CPU is scarce or must stay quiet, or when GDRCopy is unavailable,
-at a cost of a few percent on signal-heavy traffic.
 
 ## Tuner plugin
 

@@ -922,7 +922,7 @@ static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v15_t* con
   }
   if (config->backendVersion != NCCL_GIN_MRC_VERSION) {
     WARN("GIN/MRC : NCCL's MRC device code has layout version %d; this plugin implements %d, with CPU-managed receive "
-         "queues. Build NCCL and this plugin from the same branch (a GPU RQ NCCL needs the GPU RQ plugin)",
+         "queues. Build NCCL and this plugin from matching branches",
          config->backendVersion, NCCL_GIN_MRC_VERSION);
     return ncclInvalidUsage;
   }

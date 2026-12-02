@@ -85,7 +85,7 @@ $(GIN_OSS_OBJS): $(OBJDIR)/%.o: %.cc Makefile
 	  { echo "NCCL_HOME=$(NCCL_HOME) has no open-source GPUNetIO headers (build NCCL from the MRC branch)"; exit 1; }
 	$(CXX) $(CXXFLAGS) -Igin_mrc -I$(NCCL_DOCA_OSS_INC) -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include -MMD -MP -c $< -o $@
 
-# Single-node RCX loopback check of put_immediate + CPU signal delivery (see the test source).
+# Single-node RCX loopback check of MRC signal immediates + CPU signal delivery (see the test source).
 GIN_TEST ?= ../gin_mrc_rcx_loopback
 gin-test: $(GIN_TEST)
 
