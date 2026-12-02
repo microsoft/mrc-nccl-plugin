@@ -928,9 +928,8 @@ static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v15_t* con
   }
   // Signal ids travel in the immediate, so a context's whole table must fit the id field.
   if (signalTableSize > mrcCpuRqMaxSignalIds()) {
-    WARN("GIN/MRC : %d signals + %d RDW counters exceed the %u signal ids of a Write-with-Immediate; rebuild "
-         "NCCL and this plugin with -DDOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT=24 for 8M ids",
-         nSignals, 3 * nranks, mrcCpuRqMaxSignalIds());
+    WARN("GIN/MRC : %d signals + %d RDW counters exceed the %u signal ids of a Write-with-Immediate", nSignals,
+         3 * nranks, mrcCpuRqMaxSignalIds());
     return ncclInvalidUsage;
   }
   // config->peerArray is ignored: every rank connects a QP to every peer, which v15 allows, and

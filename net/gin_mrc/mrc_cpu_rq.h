@@ -2,17 +2,18 @@
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * CPU RQ mode of the MRC GIN plugin. NCCL's device code is built on the
- * open-source DOCA GPUNetIO that NCCL embeds: it sends with
- * doca_gpu_dev_verbs_put_immediate, whose immediate carries a signal op, id and
- * value, and never touches the receive queues. This module, built against the
- * open-source GPUNetIO headers NCCL installs (and nothing from the DOCA SDK):
+ * open-source DOCA GPUNetIO that NCCL embeds: it sends Write-with-Immediates
+ * whose immediate carries a signal id and value in MRC's format
+ * (NCCL_GIN_MRC_SIGNAL_IMM_* in NCCL's gin_mrc_dev.h), and never touches the
+ * receive queues. This module, built against the open-source GPUNetIO headers
+ * NCCL installs (and nothing from the DOCA SDK):
  *   - lays out the open-source struct doca_gpu_dev_verbs_qp that device code
  *     drives, from the send queue of the DOCA SDK QP (mrcQpDesc);
  *   - drains the host-memory receive CQs on the CPU, applies each immediate
  *     to its GPU signal slot through a GDRCopy mapping, and returns the
  *     receive credits through the doorbell record.
- * Same wire format and semantics as the open-source signal maps and
- * doca_gpu_verbs_rq_progress().
+ * Same semantics as the open-source signal maps and doca_gpu_verbs_rq_progress(),
+ * except that a split add (immediates flagged "more") is published at once.
  ************************************************************************/
 
 #ifndef MRC_CPU_RQ_H_
@@ -28,7 +29,7 @@
 extern "C" {
 #endif
 
-// Signal ids a Write-with-Immediate can address (DOCA_GPUNETIO_VERBS_SIGNAL_MAX_SIGNALS).
+// Signal ids a Write-with-Immediate can address (NCCL_GIN_MRC_SIGNAL_MAX_IDS).
 uint32_t mrcCpuRqMaxSignalIds(void);
 
 // GPU array of n open-source struct doca_gpu_dev_verbs_qp, one per description. Returns a cudaError_t.
@@ -65,6 +66,12 @@ struct mrcCpuRq {
   uint64_t dbrPi;
   uint64_t dbrPiShadow;
   int fatal;
+  // Split add in progress: immediates flagged "more" so far. They arrive back to back on this
+  // queue, and their sum is published with the last one.
+  bool pending;
+  uint32_t pendingId;
+  uint64_t pendingValue;
+  uint32_t pendingImm; // the first of them, for diagnostics
 };
 
 struct mrcCpuRqError {

@@ -96,9 +96,6 @@ cd mrc-nccl-plugin
 make gin MRC_HOME=/opt/mellanox/doca CUDA_HOME=/usr/local/cuda NCCL_HOME=/path/to/nccl/build
 ```
 
-If you change the signal immediate layout (see [Signals and receive queues](#signals-and-receive-queues)),
-pass the same `-DDOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT` to NCCL and, in `CXXFLAGS`, to the plugin.
-
 **Step 3: build applications against that NCCL.** Compile any code that uses the device API with
 `-I/path/to/nccl/build/include`, for `sm_100` or newer with CUDA 13.0 or newer. MRC device code is
 then compiled in next to GDAKI, and `NCCL_GIN_TYPE=6` selects MRC at run time (GDAKI has priority
@@ -115,17 +112,21 @@ export NCCL_EP_JIT_BUILD_INCLUDE_DIR=/path/to/nccl/build/include
 ### Signals and receive queues
 
 The plugin creates the RCX QPs with the DOCA SDK and lays the open-source device QP struct over the send
-queue of each QP. A put with a signal is a single `doca_gpu_dev_verbs_put_immediate` whose immediate
-packs the signal id and value; zero-length Write-with-Immediates carry signals without data and the
-further chunks of a large Add. A progress thread of the GIN plugin drains the host-memory receive CQs,
-adds each value to the GPU slot of its signal through a GDRCopy mapping (forced-PCIe with Data Direct),
-and returns the receive credits, with the same semantics as the open-source GPUNetIO
-`doca_gpu_verbs_rq_progress` and signal maps. Device code only reads signal slots.
+queue of each QP. A put with a signal is a single Write-with-Immediate on its last data WQE;
+zero-length Write-with-Immediates carry signals without data and the further immediates of a large Add.
+A progress thread of the GIN plugin drains the host-memory receive CQs, adds each value to the GPU slot
+of its signal through a GDRCopy mapping (forced-PCIe with Data Direct), and returns the receive
+credits, with the same semantics as the open-source GPUNetIO `doca_gpu_verbs_rq_progress` and signal
+maps. Device code only reads signal slots.
 
-The 15-bit signal id of the default immediate layout bounds a context to 32768 signals (NCCL signals
-plus 3 per rank for `get`). Larger devComms fail context creation; rebuild NCCL and the plugin with
-`-DDOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT=24` for 23-bit ids, at the cost of 8-bit signal values (a
-larger `ncclGin_SignalAdd` is split into more immediates).
+The immediate uses MRC's own format, defined by `NCCL_GIN_MRC_SIGNAL_IMM_*` in NCCL's
+`nccl_device/gin/mrc/gin_mrc_dev.h`, which the plugin includes from `NCCL_HOME`: a 23-bit signal id, an
+8-bit value and a "more" flag. A context therefore has up to 8M signal ids (NCCL signals plus 3 per
+rank for `get`); larger devComms fail context creation. A `ncclGin_SignalAdd` larger than 255 is split
+into several immediates (at most 64, so adds up to 16320), all but the last flagged "more". The plugin
+publishes their sum with the last one, so device code never sees part of an add. NCCL and the plugin
+must be built from matching branches: the plugin rejects NCCL device code of another MRC layout
+version.
 
 ## Run (NCCL)
 

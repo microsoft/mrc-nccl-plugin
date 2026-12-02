@@ -4,9 +4,10 @@
  * Single-node loopback check of the MRC GIN CPU RQ data path: two QPs of one
  * NIC (RCX by default) built on the DOCA SDK (mrc_qp) and connected to each
  * other, Write-with-Immediate posted from a CUDA kernel with the open-source
- * GPUNetIO doca_gpu_dev_verbs_put_immediate() that NCCL embeds, and the
- * receive queues drained on the CPU into GPU signal slots (mrc_cpu_rq), as
- * the GIN plugin does for its loopback responder.
+ * GPUNetIO device code that NCCL embeds, carrying MRC signal immediates
+ * (gin_mrc_dev.h) as NCCL's MRC backend does, and the receive queues drained on
+ * the CPU into GPU signal slots (mrc_cpu_rq), as the GIN plugin does for its
+ * loopback responder.
  *
  * Checks that every signal is delivered and that each payload is visible
  * once its signal is, and reports the ping-pong latency (one way = half a
@@ -36,6 +37,7 @@
 #include <doca_gpunetio_device.h>
 
 #include "../mrc_cpu_rq.h"
+#include "nccl_device/gin/mrc/gin_mrc_dev.h"
 #include "rcx_loopback_host.h"
 
 #define CHECK(cond, ...)                                                                                              \
@@ -108,30 +110,56 @@ __device__ static uint64_t nowNs() {
   return t;
 }
 
+// Write of bytes (zero-length when 0) whose last WQE is a Write-with-Immediate adding 1 to signal
+// sigId, as NCCL's MRC backend posts it.
+template <enum doca_gpu_dev_verbs_resource_sharing_mode kMode>
+__device__ static void putSignal(doca_gpu_dev_verbs_qp* qp, doca_gpu_dev_verbs_addr raddr,
+                                 doca_gpu_dev_verbs_addr laddr, size_t bytes, uint32_t sigId) {
+  constexpr auto kNic = DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
+  constexpr auto kCq = DOCA_GPUNETIO_VERBS_CQ_64B;
+  const uint32_t imm = NCCL_GIN_MRC_SIGNAL_IMM(sigId, 1, false);
+  const uint32_t n =
+    bytes == 0 ? 1 : doca_gpu_dev_verbs_div_ceil_aligned_pow2_32bits(bytes, DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE_SHIFT);
+  const uint64_t base = doca_gpu_dev_verbs_reserve_wq_slots<kMode, DOCA_GPUNETIO_VERBS_QP_SQ, kCq>(qp, n);
+  uint64_t idx = base;
+  size_t remaining = bytes;
+  for (uint32_t i = 0; i < n; i++) {
+    idx = base + i;
+    const size_t len = remaining > DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE ? DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE : remaining;
+    const bool last = i + 1 == n;
+    doca_gpu_dev_verbs_wqe_prepare_write(
+      qp, doca_gpu_dev_verbs_get_wqe_ptr(qp, idx), idx,
+      last ? DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE_IMM : DOCA_GPUNETIO_IB_MLX5_OPCODE_RDMA_WRITE,
+      doca_gpu_dev_verbs_get_ctrl_flags<DOCA_GPUNETIO_VERBS_QP_SQ, kCq>(qp, DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_DEFAULT),
+      last ? imm : 0, raddr.addr + i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE, raddr.key,
+      laddr.addr + i * DOCA_GPUNETIO_VERBS_MAX_TRANSFER_SIZE, laddr.key, len);
+    remaining -= len;
+  }
+  doca_gpu_dev_verbs_mark_wqes_ready<kMode>(qp, base, idx);
+  constexpr auto kScope = kMode == DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU ? DOCA_GPUNETIO_VERBS_SYNC_SCOPE_THREAD
+                                                                                 : DOCA_GPUNETIO_VERBS_SYNC_SCOPE_GPU;
+  doca_gpu_dev_verbs_submit<kMode, kScope, kNic>(qp, idx + 1);
+}
+
 // Ping-pong: A writes B's buffer and adds 1 to B's signal; once seen, B answers likewise.
 __global__ void pingPong(doca_gpu_dev_verbs_qp* qpA, doca_gpu_dev_verbs_qp* qpB, uint8_t* bufA, uint8_t* bufB,
                          uint32_t keyA, uint32_t keyB, size_t bytes, uint64_t* sigAtB, uint64_t* sigAtA, int iters,
                          int warmup, uint64_t* out) {
   constexpr auto kMode = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE;
-  constexpr auto kNic = DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
-  constexpr auto kCq = DOCA_GPUNETIO_VERBS_CQ_64B;
   doca_gpu_dev_verbs_addr a = {(uint64_t)bufA, keyA}, b = {(uint64_t)bufB, keyB};
   uint64_t start = 0;
-  doca_gpu_dev_verbs_ticket_t t;
   for (int i = 0; i < warmup + iters; i++) {
     if (i == warmup) start = nowNs();
     *(volatile uint8_t*)bufA = (uint8_t)i;
     __threadfence_system();
-    doca_gpu_dev_verbs_put_immediate<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, kMode, kNic, kCq>(qpA, b, a, bytes, kSigAtB, 1,
-                                                                                          &t);
+    putSignal<kMode>(qpA, b, a, bytes, kSigAtB);
     while (loadSys(sigAtB) < (uint64_t)i + 1) {
     }
     if (bytes > 0 && *(volatile uint8_t*)bufB != (uint8_t)i) {
       printf("ping %d: payload %u not visible with its signal\n", i, *(volatile uint8_t*)bufB);
       out[1] = 1;
     }
-    doca_gpu_dev_verbs_put_immediate<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, kMode, kNic, kCq>(qpB, a, b, bytes, kSigAtA, 1,
-                                                                                          &t);
+    putSignal<kMode>(qpB, a, b, bytes, kSigAtA);
     while (loadSys(sigAtA) < (uint64_t)i + 1) {
     }
   }
@@ -172,16 +200,12 @@ __global__ void pingPongPolled(doca_gpu_dev_verbs_qp* qpA, doca_gpu_dev_verbs_qp
 __global__ void stream(doca_gpu_dev_verbs_qp* qpA, uint8_t* bufA, uint8_t* bufB, uint32_t keyA, uint32_t keyB,
                        size_t bytes, uint64_t* sigAtB, uint64_t base, int msgs, uint64_t* out) {
   constexpr auto kMode = DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_GPU;
-  constexpr auto kNic = DOCA_GPUNETIO_VERBS_NIC_HANDLER_GPU_SM_DB;
-  constexpr auto kCq = DOCA_GPUNETIO_VERBS_CQ_64B;
   __syncthreads();
   uint64_t start = nowNs();
   for (int i = threadIdx.x; i < msgs; i += blockDim.x) {
     doca_gpu_dev_verbs_addr a = {(uint64_t)bufA + (size_t)threadIdx.x * bytes, keyA};
     doca_gpu_dev_verbs_addr b = {(uint64_t)bufB + (size_t)threadIdx.x * bytes, keyB};
-    doca_gpu_dev_verbs_ticket_t t;
-    doca_gpu_dev_verbs_put_immediate<DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD, kMode, kNic, kCq>(qpA, b, a, bytes, kSigAtB, 1,
-                                                                                          &t);
+    putSignal<kMode>(qpA, b, a, bytes, kSigAtB);
   }
   if (threadIdx.x == 0) {
     while (loadSys(sigAtB) < base + msgs) {

@@ -19,11 +19,13 @@
 
 #include <common/doca_gpunetio_verbs_dev.h>
 
+#include "nccl_device/gin/mrc/gin_mrc_dev.h"
+
 #define MRC_GPU_PAGE_SIZE (1UL << 16)
 // Bounds the work of one poll, as doca_gpu_verbs_rq_progress() does.
 #define MRC_RQ_MAX_CQES_PER_POLL 64
 
-uint32_t mrcCpuRqMaxSignalIds(void) { return DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK + UINT32_C(1); }
+uint32_t mrcCpuRqMaxSignalIds(void) { return NCCL_GIN_MRC_SIGNAL_MAX_IDS; }
 
 /* ── Device QPs for the open-source GPUNetIO device code ──────────── */
 
@@ -205,18 +207,36 @@ void mrcCpuRqInit(struct mrcCpuRq* rq, const struct mrcQpDesc* d) {
   rq->dbrPi = rq->dbrPiShadow = d->rq_wqe_num;
 }
 
-static void applySignal(struct mrcCpuRqSignals* s, uint32_t imm) {
-  const uint32_t op = (imm >> DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_SHIFT) & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_OP_MASK;
-  const uint32_t id = (imm >> DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_SHIFT) & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_ID_MASK;
-  const uint64_t val = (imm >> DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_SHIFT) & DOCA_GPUNETIO_VERBS_SIGNAL_IMM_VAL_MASK;
-  // Undeliverable immediates are counted and consumed, so they cannot stall the queue.
-  if ((op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_ADD && op != DOCA_GPUNETIO_VERBS_SIGNAL_OP_SET) || id >= s->nIds) {
-    if (s->dropped++ == 0) s->droppedImm = imm;
+// Undeliverable immediates are counted and consumed, so they cannot stall the queue.
+static void dropSignal(struct mrcCpuRqSignals* s, uint32_t imm) {
+  if (s->dropped++ == 0) s->droppedImm = imm;
+}
+
+static void applySignal(struct mrcCpuRq* rq, struct mrcCpuRqSignals* s, uint32_t imm) {
+  const bool more = (imm & NCCL_GIN_MRC_SIGNAL_IMM_MORE) != 0;
+  const uint32_t id = (imm >> NCCL_GIN_MRC_SIGNAL_IMM_ID_SHIFT) & NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK;
+  const uint64_t val = (imm >> NCCL_GIN_MRC_SIGNAL_IMM_VAL_SHIFT) & NCCL_GIN_MRC_SIGNAL_IMM_VAL_MASK;
+  // The immediates of a split add are contiguous on the queue, so a different id ends the add early.
+  if (rq->pending && rq->pendingId != id) {
+    dropSignal(s, rq->pendingImm);
+    rq->pending = false;
+  }
+  if (id >= s->nIds) {
+    dropSignal(s, imm);
     return;
   }
+  if (!rq->pending) {
+    rq->pendingId = id;
+    rq->pendingValue = 0;
+    rq->pendingImm = imm;
+  }
+  rq->pendingValue += val;
+  rq->pending = more;
+  if (more) return;
+
   volatile uint64_t* slot = &s->slots[id];
   if (s->mcst) (void)*(volatile uint8_t*)slot;
-  const uint64_t v = op == DOCA_GPUNETIO_VERBS_SIGNAL_OP_SET ? val : s->shadow[id] + val;
+  const uint64_t v = s->shadow[id] + rq->pendingValue;
   s->shadow[id] = v;
   *slot = v;
 }
@@ -255,7 +275,7 @@ int mrcCpuRqPoll(struct mrcCpuRq* rq, struct mrcCpuRqSignals* sigs, bool* progre
       }
       break;
     }
-    applySignal(sigs, le32toh(cqe->imm_inval_pkey));
+    applySignal(rq, sigs, le32toh(cqe->imm_inval_pkey));
     consumed++;
   }
 
