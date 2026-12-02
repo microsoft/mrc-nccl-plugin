@@ -6,7 +6,7 @@ External NCCL plugins using MRC (Multi-Path Reliable Connection) as transport:
   the network name `MRC` and requires a NCCL runtime that supports v12; the legacy C sources are not
   part of this build.
 * **GIN plugin** (`libnccl-gin-mrc.so`) — GPU-initiated networking, NCCL GIN plugin ABI v15. Provides the
-  host half of NCCL's `NCCL_NET_DEVICE_GIN_MRC` backend; the device half ships inside NCCL as
+  host half of NCCL's `NCCL_NET_DEVICE_GIN_MRC_GDA` backend; the device half ships inside NCCL as
   `nccl_device/gin/mrc/`. This branch implements GIN with CPU-managed receive queues (below).
 * **Tuner plugin** (`libnccl-tuner-mrc.so`) — selects NCCL algorithms and protocols; see
   [Tuner plugin](#tuner-plugin).

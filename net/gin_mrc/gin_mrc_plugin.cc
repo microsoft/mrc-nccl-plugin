@@ -3,7 +3,7 @@
  *
  * NCCL GIN plugin for MRC.
  *
- * Host side of the NCCL_NET_DEVICE_GIN_MRC backend: discovers MRC-capable
+ * Host side of the NCCL_NET_DEVICE_GIN_MRC_GDA backend: discovers MRC-capable
  * NICs, builds the RCX queue pairs, registers symmetric memory, and publishes
  * the GPU-resident context that NCCL's in-tree device code
  * (nccl_device/gin/mrc/gin_mrc.h) drives from CUDA kernels.
@@ -641,7 +641,7 @@ static ncclResult_t mrcGinGetGinProperties(ncclGinProperties_v15_t* ginProps) {
   // Notably NCCL's GIN symmetric kernels do use VA signals: set
   // NCCL_SYM_GIN_KERNELS_ENABLE=0 when a workload would engage them.
   ginProps->supportsVASignals = true;
-  // Must match ncclGinApi_BarrierOptions<NCCL_NET_DEVICE_GIN_MRC> in NCCL's gin_mrc.h.
+  // Must match ncclGinApi_BarrierOptions<NCCL_NET_DEVICE_GIN_MRC_GDA> in NCCL's gin_mrc.h.
   ginProps->barrierOptions = NCCL_GIN_BARRIER_DEFAULT;
   return ncclSuccess;
 }
@@ -704,7 +704,7 @@ static ncclResult_t mrcGinGetProperties(int dev, ncclNetProperties_v12_t* props)
   // plugins to agree for a device, and NCCL >= 2.32 orders each GPU's GIN connections by rail and
   // plane, so on multi-plane fabrics they keep connection i of every rank on the same plane.
 
-  props->netDeviceType = (ncclNetDeviceType)NCCL_NET_DEVICE_GIN_MRC;
+  props->netDeviceType = (ncclNetDeviceType)NCCL_NET_DEVICE_GIN_MRC_GDA;
   props->vProps.ndevs = 1;
   props->vProps.devs[0] = dev;
   return ncclSuccess;
@@ -1175,7 +1175,7 @@ static ncclResult_t mrcGinCreateContext(void* collComm, ncclGinConfig_v15_t* con
   }
   ctx->progressStarted = true;
 
-  devHandle->netDeviceType = (ncclNetDeviceType)NCCL_NET_DEVICE_GIN_MRC;
+  devHandle->netDeviceType = (ncclNetDeviceType)NCCL_NET_DEVICE_GIN_MRC_GDA;
   devHandle->netDeviceVersion = config->backendVersion;
   devHandle->handle = (void*)ctx->ctxBuf.gpu;
   devHandle->size = 0;
