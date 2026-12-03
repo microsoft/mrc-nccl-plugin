@@ -212,6 +212,44 @@ static void dropSignal(struct mrcCpuRqSignals* s, uint32_t imm) {
   if (s->dropped++ == 0) s->droppedImm = imm;
 }
 
+static void publishSlot(struct mrcCpuRqSignals* s, uint32_t id, uint64_t v) {
+  volatile uint64_t* slot = &s->slots[id];
+  if (s->mcst) (void)*(volatile uint8_t*)slot;
+  s->shadow[id] = v;
+  *slot = v;
+}
+
+void mrcCpuRqRdwResponse(struct mrcCpuRqSignals* s, uint32_t server, uint32_t seq, bool ok) {
+  struct mrcCpuRqRdwOrder* o = &s->rdwOrder[server];
+  const uint32_t mask = NCCL_GIN_MRC_RDW_SEQ_MASK;
+  seq &= mask;
+  const uint32_t bit = seq & 63, word = seq >> 6;
+  if (((seq - (uint32_t)o->next) & mask) >= s->rdwWindow || (o->arrived[word] >> bit & 1)) {
+    s->rdwBad++;
+    return;
+  }
+  o->arrived[word] |= 1ull << bit;
+  if (ok) o->isOk[word] |= 1ull << bit;
+
+  const uint64_t ok0 = o->ok, err0 = o->err;
+  for (;;) {
+    const uint32_t n = (uint32_t)o->next & mask, nb = n & 63, nw = n >> 6;
+    if (!(o->arrived[nw] >> nb & 1)) break;
+    if (o->isOk[nw] >> nb & 1) o->ok++;
+    else o->err++;
+    o->arrived[nw] &= ~(1ull << nb);
+    o->isOk[nw] &= ~(1ull << nb);
+    o->next++;
+  }
+  if (o->err != err0) {
+    publishSlot(s, s->rdwRespBase + s->rdwNRanks + server, o->err);
+    // Order the error count ahead of any subsequent OK count (in this call or later in the same
+    // poll sweep) so a GPU waiter reading OK then error cannot miss the error.
+    mrcCpuRqCommitFence(s->strongFence);
+  }
+  if (o->ok != ok0) publishSlot(s, s->rdwRespBase + server, o->ok);
+}
+
 static void applySignal(struct mrcCpuRq* rq, struct mrcCpuRqSignals* s, uint32_t imm) {
   const bool more = (imm & NCCL_GIN_MRC_SIGNAL_IMM_MORE) != 0;
   const uint32_t id = (imm >> NCCL_GIN_MRC_SIGNAL_IMM_ID_SHIFT) & NCCL_GIN_MRC_SIGNAL_IMM_ID_MASK;
@@ -225,6 +263,11 @@ static void applySignal(struct mrcCpuRq* rq, struct mrcCpuRqSignals* s, uint32_t
     dropSignal(s, imm);
     return;
   }
+  if (!more && !rq->pending && id - s->rdwRespBase < 2 * s->rdwNRanks) {
+    const uint32_t r = id - s->rdwRespBase;
+    mrcCpuRqRdwResponse(s, r % s->rdwNRanks, (uint32_t)val, r < s->rdwNRanks);
+    return;
+  }
   if (!rq->pending) {
     rq->pendingId = id;
     rq->pendingValue = 0;
@@ -234,11 +277,7 @@ static void applySignal(struct mrcCpuRq* rq, struct mrcCpuRqSignals* s, uint32_t
   rq->pending = more;
   if (more) return;
 
-  volatile uint64_t* slot = &s->slots[id];
-  if (s->mcst) (void)*(volatile uint8_t*)slot;
-  const uint64_t v = s->shadow[id] + rq->pendingValue;
-  s->shadow[id] = v;
-  *slot = v;
+  publishSlot(s, id, s->shadow[id] + rq->pendingValue);
 }
 
 int mrcCpuRqPoll(struct mrcCpuRq* rq, struct mrcCpuRqSignals* sigs, bool* progressed, struct mrcCpuRqError* err) {

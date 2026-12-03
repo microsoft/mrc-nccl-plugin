@@ -139,7 +139,7 @@ not supported.
 With `NCCL_DEBUG=INFO`, every rank logs its GIN contexts:
 
 ```
-GIN/MRC : rank 0 created 2 contexts over 16 ranks on mlx5_1 (CPU RQ, RQ depth 1024, RDW get window 4, Data Direct on, ...)
+GIN/MRC : rank 0 created 2 contexts over 16 ranks on mlx5_1 (CPU RQ, RQ depth 1024, RDW get window 4, CPU get fallback on after 100 us, Data Direct on, ...)
 ```
 
 The plugin needs GDRCopy (`libgdrapi.so`) on every node. If it cannot map the signal table, context
@@ -152,8 +152,9 @@ sit on disjoint planes, give NICs that share a GPU group the same rail and give 
 example `NCCL_IB_HCA==mlx5_0:1:0:0,mlx5_1:1:0:1,mlx5_2:1:1:0,mlx5_3:1:1:1`. Without them, NCCL 2.32
 may pair NICs on different planes and QP setup fails with `failed to connect QP`.
 
-Each GIN context needs one MRC QP per peer, so a device communicator uses about
-`ginContextCount / connections × (nRanks + 1)` QPs per rank on each NIC. MRC NICs cap the number of
+Each GIN context needs one MRC QP per peer, and the `get` CPU fallback one more per peer per GIN
+connection, so a device communicator uses about `(ginContextCount / connections + 1) × (nRanks + 1)` QPs
+per rank on each NIC (`NCCL_GIN_MRC_GET_CPU_FALLBACK=0` drops the extra QPs). MRC NICs cap the number of
 connected QPs, and every process on the NIC shares the cap: about 3K per NIC was observed on Pilot.
 When the cap is hit, the INIT->RTR transition fails with a firmware `BAD_PARAM_ERR` and the plugin logs
 `QP connect failed after N of M QPs`. In that case, request fewer GIN contexts. A failure at 0 QPs
