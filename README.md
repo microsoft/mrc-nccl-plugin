@@ -1,28 +1,48 @@
 # mrc-nccl-plugin
 
-External NCCL plugins for MRC (Multi-Path Reliable Connection).
+External NCCL plugins using MRC (Multi-Path Reliable Connection) as transport:
 
-| Plugin | Library | Source | Make target |
-|--------|---------|--------|-------------|
-| NET | `libnccl-net-mrc.so` | [net/](net/) | `make net` |
-| Tuner | `libnccl-tuner-mrc.so` | [tuner/](tuner/) | `make tuner` |
+* **NET plugin** (`libnccl-net-mrc.so`) — host-initiated networking, NCCL NET plugin ABI v12. Reports
+  the network name `MRC` and requires a NCCL runtime that supports v12; the legacy C sources are not
+  part of this build.
+* **GIN plugin** (`libnccl-gin-mrc.so`) — GPU-initiated networking, NCCL GIN plugin ABI v15. Provides the
+  host half of NCCL's `NCCL_NET_DEVICE_GIN_MRC_GDA` backend; the device half ships inside NCCL as
+  `nccl_device/gin/mrc/`. GIN signals are delivered from CPU-managed receive queues (below).
+* **Tuner plugin** (`libnccl-tuner-mrc.so`) — selects NCCL algorithms and protocols; see
+  [Tuner plugin](#tuner-plugin).
 
 `make` (or `make all`) builds every plugin. To build only some of them, use their make targets (for example, `make tuner`) or set `PLUGINS` to a space-separated list (for example, `make PLUGINS=tuner`). `make clean` removes the build output for all plugins.
 
-## NET plugin
+## GIN receive queues: CPU managed
 
-The NET plugin uses MRC as the transport. This rebased C++ branch builds the NCCL NET v12 ABI and reports the network name `MRC`. It requires a NCCL runtime that supports v12; the legacy C sources are not part of this build.
+MRC QPs have no RDMA atomics, so every GIN signal travels as the immediate of an RDMA
+Write-with-Immediate. Each one consumes a receive WQE on the target and produces a receive completion.
+The receive queues are managed by the CPU:
 
+* A progress thread of the GIN plugin drains the receive CQs, which are in host memory, and adds each
+  signal value to its GPU slot through GDRCopy. Signals are applied even if no kernel is running on the
+  receiver.
+* NCCL's device code posts the Write-with-Immediates with the open-source GPUNetIO device code that NCCL
+  bundles, carrying MRC's own signal immediate (see [Signals and receive queues](#signals-and-receive-queues)).
+* GDRCopy is required on every node, with forced-PCIe support for Data Direct.
+* It costs one busy-polling host thread per GIN context set (per device communicator and NIC).
+* Defaults: `NCCL_GIN_MRC_RQ_DEPTH` 1024, `NCCL_GIN_MRC_MIN_RNR_TIMER` 1 (0.01 ms).
+* NCCL reports backend version 1 to the plugin. The plugin rejects other versions, so build it against
+  the NCCL MRC branch below.
 
-### Requirements
+## Requirements
 
 * MRC
 * CUDA
 * OFED
 * NCCL with NET v12 support (runtime)
 * A C++17 compiler, Make, and Python 3 (build)
+* For the GIN plugin only: the DOCA SDK (verbs and GPUNetIO, for the RCX QP type; `MRC_HOME`, default
+  `/opt/mellanox/doca`), an NCCL build with GIN MRC from the same branch (`NCCL_HOME`), and GDRCopy
 
-### Build
+## Build
+
+### NET plugin
 
 ```bash
 make net MRC_HOME=/path/to/mrc CUDA_HOME=/path/to/cuda
@@ -32,15 +52,180 @@ Debug build
 make net MRC_HOME=/path/to/mrc CUDA_HOME=/path/to/cuda DEBUG=1
 ```
 
-To supply `nccl.h` from a custom NCCL installation, add `NCCL_HOME=/path/to/nccl/build` to the make command. `nccl.h` will be included from `$(NCCL_HOME)/include`.
+To supply `nccl.h` from a custom NCCL installation, add `NCCL_HOME=/path/to/nccl/build` to the make
+command. `nccl.h` will be included from `$(NCCL_HOME)/include`. A plain `make` builds every plugin
+(`net`, `tuner`, and `gin`). For a parallel build, run `make -j net` and `make -j gin` one after the other: both
+share one object directory, so a top-level `make -j` can link one plugin while the other is still
+rewriting a shared object. The output libraries are `libnccl-net-mrc.so` and `libnccl-gin-mrc.so`, with
+`mrc` as the suffix of each plugin library.
 
-`libnccl-net-mrc.so` will be generated after building. `mrc` is the suffix of the plugin library.
+### GIN plugin and NCCL
 
-### Run (NCCL)
+The device half of the MRC GIN backend lives in NCCL (branch `mrc-gin-v2.32.7-cpu-rq`). It is compiled
+in by default for CUDA 13.0 or newer and `sm_100` or newer, next to GDAKI.
+
+**Step 1: build NCCL.** The device code uses the open-source
+[GPUNetIO](https://github.com/NVIDIA-DOCA/gpunetio) device code that NCCL bundles for GDAKI (v5.1 on
+NCCL's `dev` branch, which the MRC branch is based on). Its device headers are installed with NCCL's,
+and the GIN plugin's CPU RQ code compiles against them, together with NCCL's
+`nccl_device/gin/mrc/gin_mrc_dev.h`, which defines the signal immediate. To use another open-source
+GPUNetIO tree instead, pass `DOCA_HOME=/path/to/gpunetio`. For GB200 (`sm_100`):
+
+```bash
+cd /path/to/nccl
+make -j src.build BUILDDIR=$PWD/build \
+  NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100"
+```
+
+**Step 2: build the GIN plugin** against that NCCL. It is built on the DOCA SDK in `MRC_HOME`.
+
+```bash
+cd mrc-nccl-plugin
+make gin MRC_HOME=/opt/mellanox/doca CUDA_HOME=/usr/local/cuda NCCL_HOME=/path/to/nccl/build
+```
+
+**Step 3: build applications against that NCCL.** Compile any code that uses the device API with
+`-I/path/to/nccl/build/include`, for `sm_100` or newer with CUDA 13.0 or newer. MRC device code is
+then compiled in next to GDAKI, and `NCCL_GIN_TYPE=6` selects MRC at run time (GDAKI has priority
+otherwise). The NCCL install carries the GPUNetIO device headers MRC needs, so the application needs
+no DOCA include path or library beyond it.
+
+JIT-compiled kernels, such as NCCL EP's, are compiled at run time against the NCCL headers they find.
+Set the following for every rank:
+
+```bash
+export NCCL_EP_JIT_BUILD_INCLUDE_DIR=/path/to/nccl/build/include
+```
+
+### Signals and receive queues
+
+The plugin creates the RCX QPs with the DOCA SDK and lays the open-source device QP struct over the send
+queue of each QP. A put with a signal is a single Write-with-Immediate on its last data WQE;
+zero-length Write-with-Immediates carry signals without data and the further immediates of a large Add.
+A progress thread of the GIN plugin drains the host-memory receive CQs, adds each value to the GPU slot
+of its signal through a GDRCopy mapping (forced-PCIe with Data Direct), and returns the receive
+credits, with the same semantics as the open-source GPUNetIO `doca_gpu_verbs_rq_progress` and signal
+maps. Device code only reads signal slots.
+
+The immediate uses MRC's own format, defined by `NCCL_GIN_MRC_SIGNAL_IMM_*` in NCCL's
+`nccl_device/gin/mrc/gin_mrc_dev.h`, which the plugin includes from `NCCL_HOME`: a 23-bit signal id, an
+8-bit value and a "more" flag. A context therefore has up to 8M signal ids (NCCL signals plus 3 per
+rank for `get`); larger devComms fail context creation. A `ncclGin_SignalAdd` larger than 255 is split
+into several immediates (at most 64, so adds up to 16320), all but the last flagged "more". The plugin
+publishes their sum with the last one, so device code never sees part of an add. NCCL and the plugin
+must be built from matching branches: the plugin rejects NCCL device code of another MRC layout
+version.
+
+## Run (NCCL)
 
 NCCL loads external plugins via the `NCCL_NET_PLUGIN` environment variable. If `NCCL_NET_PLUGIN` is set as `libnccl-net-mrc.so` or just as the suffix `mrc`, add the folder containing the plugin library to your `LD_LIBRARY_PATH`. Instead, `NCCL_NET_PLUGIN` can be set to the absolute path, for e.g., `/path/to/libnccl-net-mrc.so`.
 
 With `NCCL_DEBUG=INFO`, verify `Loaded net plugin MRC (v12)`, `Using network MRC`. For the version of mrc-nccl-plugin being used, look for `Initializing MRC plugin version` string. The plugin version and the git version will follow it. A `NET/Plugin` load error followed by `Using network IB` means NCCL fell back to its built-in transport; subsequent IB CQE errors do not establish a failure in the MRC data path. Setting `NCCL_NET=MRC` (and forwarding it to every rank) makes such fallback fail explicitly instead.
+
+The GIN plugin is selected the same way through `NCCL_GIN_PLUGIN`:
+
+```bash
+export NCCL_GIN_PLUGIN=$PWD/libnccl-gin-mrc.so
+```
+or
+```bash
+export NCCL_GIN_PLUGIN=mrc
+```
+
+Add `NCCL_GIN_TYPE=6` to force NCCL to use the MRC GIN backend rather than picking another
+available one. MRC GIN requires `NCCL_P2P_DISABLE=1`, since a GIN rank stride greater than one is
+not supported.
+
+With `NCCL_DEBUG=INFO`, every rank logs its GIN contexts:
+
+```
+GIN/MRC : rank 0 created 2 contexts over 16 ranks on mlx5_1 (CPU RQ, RQ depth 1024, RDW get window 4, CPU get fallback on after 100 us, Data Direct on, ...)
+```
+
+The plugin needs GDRCopy (`libgdrapi.so`) on every node. If it cannot map the signal table, context
+creation fails with `CPU RQ mode needs GDRCopy`.
+
+GIN connection *i* of every rank must reach connection *i* of every peer. Starting with NCCL 2.32,
+NCCL orders each GPU's GIN devices by the rail and plane IDs the plugin reports, and both plugins take
+those IDs from `NCCL_IB_HCA` entries of the form `<dev>:<port>:<rail>:<plane>`. On fabrics where NICs
+sit on disjoint planes, give NICs that share a GPU group the same rail and give each NIC its plane, for
+example `NCCL_IB_HCA==mlx5_0:1:0:0,mlx5_1:1:0:1,mlx5_2:1:1:0,mlx5_3:1:1:1`. Without them, NCCL 2.32
+may pair NICs on different planes and QP setup fails with `failed to connect QP`.
+
+Each GIN context needs one MRC QP per peer, and the `get` CPU fallback one more per peer per GIN
+connection, so a device communicator uses about `(ginContextCount / connections + 1) × (nRanks + 1)` QPs
+per rank on each NIC (`NCCL_GIN_MRC_GET_CPU_FALLBACK=0` drops the extra QPs). MRC NICs cap the number of
+connected QPs, and every process on the NIC shares the cap: about 3K per NIC was observed on Pilot.
+When the cap is hit, the INIT->RTR transition fails with a firmware `BAD_PARAM_ERR` and the plugin logs
+`QP connect failed after N of M QPs`. In that case, request fewer GIN contexts. A failure at 0 QPs
+usually means the peer NIC is on another plane.
+
+With Data Direct, a NIC is reachable over a direct PCIe link from one GPU only, so NCCL would give each
+GPU a single, GPU-specific NIC. On fabrics where the two NICs of a GPU pair sit on different planes,
+ranks would then be paired across planes. The GIN plugin therefore keeps reporting each NIC at its
+regular PCI location, so every GPU still uses one connection per plane. It enables Data Direct per
+connection, only on the NIC whose Data Direct function sits in front of the GPU
+(`NCCL_GIN_MRC_DATA_DIRECT`, on by default). `NCCL_IB_DATA_DIRECT=1` would also move the NET plugin
+and NCCL's host-RMA proxy to Data Direct, where they hit that plane mismatch, so keep it at 0 on such
+fabrics.
+
+## Test
+
+### Single-node loopback
+
+`make gin-test` builds `gin_mrc_rcx_loopback`, a single-node check of the data path. It connects
+two RCX QPs of one NIC to each other, posts Write-with-Immediates carrying MRC signal immediates from a
+kernel, as NCCL does, and delivers signals on the CPU. It reports latency and message rate, with a
+plain-write ping-pong as reference.
+
+```bash
+make gin-test NCCL_HOME=/path/to/nccl/build
+./gin_mrc_rcx_loopback -d mlx5_0 -g 0          # [-x gid] [-t rcx|rc] [-n iters] [-s bytes, 0 = no data]
+./gin_mrc_rcx_loopback -d mlx5_1 -g 0 -z       # Data Direct
+```
+
+The test prints `PASSED` on success. With `-z`, `-d` must be the NIC whose Data Direct function sits
+in front of GPU `-g`; with any other NIC, the ping-pong fails with a receive CQE error. Override
+`NVCC_GENCODE` if the GPU is not GB200 (`sm_100`).
+
+### Multi-node runs
+
+Every rank needs the plugins, the NCCL build from the same branch and the DOCA SDK libraries in its
+environment. A launch on 4 nodes × 4 GPUs with Open MPI:
+
+```bash
+NCCL_BUILD=/path/to/nccl/build
+export LD_LIBRARY_PATH=/opt/mellanox/doca/lib/aarch64-linux-gnu:$NCCL_BUILD/lib:/path/to/nccl_ep/lib:$LD_LIBRARY_PATH
+mpirun -np 16 --map-by ppr:4:node --bind-to none --hostfile hostfile \
+  -x LD_LIBRARY_PATH -x NCCL_DEBUG=INFO \
+  -x NCCL_NET_PLUGIN=/path/to/libnccl-net-mrc.so -x NCCL_GIN_PLUGIN=/path/to/libnccl-gin-mrc.so \
+  -x NCCL_GIN_TYPE=6 -x NCCL_P2P_DISABLE=1 -x NCCL_SHM_DISABLE=1 -x NCCL_NVLS_ENABLE=0 \
+  -x NCCL_MNNVL_ENABLE=0 -x NCCL_IB_HCA==mlx5_1:1:0:1,mlx5_0:1:0:0,mlx5_3:1:1:1,mlx5_2:1:1:0 \
+  -x NCCL_IB_DATA_DIRECT=0 -x NCCL_GIN_MRC_DATA_DIRECT=1 \
+  -x NCCL_EP_JIT_BUILD_INCLUDE_DIR=$NCCL_BUILD/include \
+  <binary> <args>
+```
+
+Adapt `NCCL_IB_HCA` (rail and plane IDs) to the fabric, and add the site's usual socket, GID and
+MPI transport settings. Check the log for `GIN/MRC : rank ... (CPU RQ` to confirm the MRC GIN backend.
+
+| Test | Binary and arguments | Checks | Pass criterion |
+|---|---|---|---|
+| Pure GIN all-to-all | NCCL `docs/examples/06_device_api/02_alltoall_gin/c/alltoall_gin` | Puts with signals, counters, flush | `Pure GIN AlltoAll result: PASSED` |
+| Hybrid all-to-all | NCCL `docs/examples/06_device_api/03_alltoall_hybrid/c/alltoall_hybrid` | GIN together with LSA | `Hybrid AlltoAll result: PASSED` |
+| MoE low latency | NCCL EP `ep_bench -a ll -V` | LL dispatch/combine, latency | `Global validation: Dispatch=PASSED, Combine=PASSED` |
+| MoE high throughput | NCCL EP `ep_bench -a ht -V` | HT dispatch/combine, bandwidth | `Global validation: Dispatch=PASSED, Combine=PASSED` |
+
+Build an NCCL example in its directory against the NCCL from step 1, for example
+`make MPI=1 MPI_HOME=$MPI_HOME NCCL_HOME=/path/to/nccl/build NVCC_GENCODE="-gencode=arch=compute_100,code=sm_100"`
+in `docs/examples/06_device_api/03_alltoall_hybrid/c`. `ep_bench` (`nccl-extensions`,
+`nccl_ep/ep_bench.cu`) JIT-compiles its kernels against `NCCL_EP_JIT_BUILD_INCLUDE_DIR`. Its defaults are 128 tokens for LL and 4096 for HT, hidden 7168, top-k 8, 256 experts, 10
+warm-up and 50 timed iterations.
+
+For performance, compare `ep_bench`'s `--- Host-observed performance ---` averages and p99 (LL), and
+the `--- BW based on total time ---` dispatch and combine totals (HT). Run-to-run variation on a shared
+fabric is around 10 % for LL, so alternate the configurations you compare over several rounds rather
+than running all of one first.
 
 ## Tuner plugin
 

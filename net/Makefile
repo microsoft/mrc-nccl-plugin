@@ -30,7 +30,7 @@ endif
 
 # An external plugin cannot resolve private symbols from libnccl. Fail the
 # build instead of letting dlopen fail and NCCL silently fall back to IB.
-LDFLAGS += -shared -Wl,-z,defs -Wl,--version-script=nccl-net-mrc.map
+LDFLAGS += -shared -Wl,-z,defs
 LDFLAGS += -L$(MRC_LIBDIR) -Wl,-rpath,$(MRC_LIBDIR)
 LDFLAGS += -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64
 LDLIBS += -libverbs -lnv_mrc -lcudart -ldl -lpthread -lrt
@@ -43,11 +43,64 @@ OBJS := $(SRCS:%.cc=$(OBJDIR)/%.o)
 DEPS := $(OBJS:.o=.d)
 GIT_VERSION_FILE := $(OBJDIR)/include/nccl_git_version.h
 
+# GIN plugin: the net_ib device discovery above plus the MRC QP code, built on the DOCA SDK in
+# MRC_HOME (verbs and GPUNetIO: the RCX QP type is a DOCA SDK feature). NCCL_HOME is an NCCL built
+# from the same (CPU RQ) branch. NCCL's device code is the open-source GPUNetIO it
+# embeds: mrc_cpu_rq.cc lays out its device QPs with the open-source GPUNetIO headers NCCL installs
+# (NCCL_DOCA_OSS_INC), never next to the DOCA SDK headers: they share include guards. It decodes the
+# signal immediates with NCCL's gin_mrc_dev.h, so NCCL and the plugin always agree on their format.
+GIN_OUTPUT ?= ../libnccl-gin-mrc.so
+NVCC ?= $(CUDA_HOME)/bin/nvcc
+# GB200 by default; override for other architectures.
+NVCC_GENCODE ?= -gencode=arch=compute_100,code=sm_100
+NCCL_DOCA_OSS_INC := $(NCCL_HOME)/include/nccl_device/gin/gdaki/doca_gpunetio
+GIN_DEFINES := -DDOCA_ALLOW_EXPERIMENTAL_API -DGPUNETIO_VERBS_RCX_SUPPORTED
+GIN_OSS_SRCS := gin_mrc/mrc_cpu_rq.cc
+GIN_SDK_SRCS := $(filter-out $(GIN_OSS_SRCS),$(wildcard gin_mrc/*.cc))
+GIN_SDK_OBJS := $(GIN_SDK_SRCS:%.cc=$(OBJDIR)/%.o)
+GIN_OSS_OBJS := $(GIN_OSS_SRCS:%.cc=$(OBJDIR)/%.o)
+GIN_OBJS := $(OBJS) $(GIN_SDK_OBJS) $(GIN_OSS_OBJS)
+DEPS += $(GIN_SDK_OBJS:.o=.d) $(GIN_OSS_OBJS:.o=.d)
+GIN_LDLIBS := $(LDLIBS) -lcuda -ldoca_verbs -ldoca_gpunetio -ldoca_common
+
+# NCCL's bundled mlx5dvcore.h would clash with the system mlx5dv.h the DOCA SDK headers include.
+$(GIN_SDK_OBJS): CPPFLAGS += -Igin_mrc -I$(NCCL_HOME)/include $(GIN_DEFINES) -DNCCL_BUILD_MLX5DV
+
 all: $(OUTPUT)
+
+gin: $(GIN_OUTPUT)
 
 $(OUTPUT): $(OBJS) nccl-net-mrc.map Makefile
 	@printf "Linking    %-35s > %s\n" $(notdir $@) $@
-	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+	$(CXX) $(LDFLAGS) -Wl,--version-script=nccl-net-mrc.map -o $@ $(OBJS) $(LDLIBS)
+
+$(GIN_OUTPUT): $(GIN_OBJS) nccl-gin-mrc.map Makefile
+	@printf "Linking    %-35s > %s\n" $(notdir $@) $@
+	$(CXX) $(LDFLAGS) -Wl,--version-script=nccl-gin-mrc.map -o $@ $(GIN_OBJS) $(GIN_LDLIBS)
+
+$(GIN_OSS_OBJS): $(OBJDIR)/%.o: %.cc Makefile
+	@printf "Compiling  %-35s > %s\n" $< $@
+	@mkdir -p $(dir $@)
+	@[ -f $(NCCL_DOCA_OSS_INC)/common/doca_gpunetio_verbs_dev.h ] || \
+	  { echo "NCCL_HOME=$(NCCL_HOME) has no open-source GPUNetIO headers (build NCCL from the MRC branch)"; exit 1; }
+	$(CXX) $(CXXFLAGS) -Igin_mrc -I$(NCCL_DOCA_OSS_INC) -I$(NCCL_HOME)/include -I$(CUDA_HOME)/include -MMD -MP -c $< -o $@
+
+# Single-node RCX loopback check of MRC signal immediates + CPU signal delivery (see the test source).
+GIN_TEST ?= ../gin_mrc_rcx_loopback
+gin-test: $(GIN_TEST)
+
+# The kernels use the open-source GPUNetIO device code NCCL embeds, so the test reaches the DOCA SDK
+# only through mrc_qp and its host helper, built in their own translation units.
+GIN_TEST_HOST_OBJ := $(OBJDIR)/gin_mrc/test/rcx_loopback_host.o
+$(GIN_TEST_HOST_OBJ): gin_mrc/test/rcx_loopback_host.cc gin_mrc/test/rcx_loopback_host.h Makefile
+	@mkdir -p $(dir $@)
+	$(CXX) -O2 -fPIC -std=c++17 $(GIN_DEFINES) -I$(MRC_HOME)/include -I$(CUDA_HOME)/include -c $< -o $@
+
+$(GIN_TEST): gin_mrc/test/rcx_loopback.cu $(GIN_TEST_HOST_OBJ) $(OBJDIR)/gin_mrc/mrc_qp.o $(GIN_OSS_OBJS) Makefile
+	@printf "Linking    %-35s > %s\n" $(notdir $@) $@
+	$(NVCC) -std=c++17 -O2 $(NVCC_GENCODE) -Igin_mrc -I$(NCCL_DOCA_OSS_INC) -I$(NCCL_HOME)/include -o $@ gin_mrc/test/rcx_loopback.cu \
+	  $(GIN_TEST_HOST_OBJ) $(OBJDIR)/gin_mrc/mrc_qp.o $(GIN_OSS_OBJS) -L$(MRC_LIBDIR) -Xlinker -rpath=$(MRC_LIBDIR) \
+	  -ldoca_verbs -ldoca_gpunetio -ldoca_common -libverbs -lmlx5 -lcuda -ldl
 
 $(OBJDIR)/misc/git_version.o $(OBJDIR)/transport/net_ib/init.o: $(GIT_VERSION_FILE)
 
@@ -61,10 +114,10 @@ $(OBJDIR)/%.o: %.cc
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(OBJDIR)/include -MMD -MP -c $< -o $@
 
 clean:
-	rm -rf $(OBJDIR) $(OUTPUT)
+	rm -rf $(OBJDIR) $(OUTPUT) $(GIN_OUTPUT) $(GIN_TEST)
 
 FORCE:
 
 -include $(DEPS)
 
-.PHONY: all clean FORCE
+.PHONY: all gin gin-test clean FORCE

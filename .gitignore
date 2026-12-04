@@ -9,6 +9,7 @@
 build/
 libnccl-net-mrc.so
 libnccl-tuner-mrc.so
+libnccl-gin-mrc.so
 
 # Tuner test binaries
 tuner/test/csv_tuning_main
